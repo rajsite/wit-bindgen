@@ -1,0 +1,45 @@
+package test:list-variant;
+
+// Regression test for https://github.com/bytecodealliance/wit-bindgen/issues/1592
+//
+// `entry` is a record containing a `string` and a `variant`. Its C++ layout
+// (libc++ `std::variant` keeps the active payload at offset 0, the discriminant
+// after it) differs from the Canonical ABI layout (discriminant first). Lowering
+// a `list<entry>` therefore must NOT reuse ("lower in place") the C++
+// `wit::vector`/`std::span` storage, or the per-element canonical writes clobber
+// the C++ payload before it is read.
+//
+// The interface exercises both non-canonical list lowering paths:
+//   * `make-entries`            -> exported list result   (realloc = Some)
+//   * `roundtrip(list<entry>)`  -> imported list argument (realloc = None)
+//                                  and an exported list result
+interface to-test {
+  variant item {
+    num(u32),
+    text(string),
+    toggle(bool),
+  }
+
+  record entry {
+    key: string,
+    value: item,
+  }
+
+  // Build a list of entries entirely on the callee side and return it.
+  make-entries: func() -> list<entry>;
+
+  // Receive a borrowed list of entries and echo it straight back. The borrowed
+  // argument must be lowered into a fresh canonical buffer (and freed after the
+  // call) without freeing the caller-owned element contents.
+  roundtrip: func(items: list<entry>) -> list<entry>;
+}
+
+world runner {
+  import to-test;
+
+  export run: func();
+}
+
+world test {
+  export to-test;
+}

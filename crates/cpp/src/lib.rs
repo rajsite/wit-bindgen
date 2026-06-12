@@ -35,18 +35,11 @@ pub const POINTER_SIZE_EXPRESSION: &str = "sizeof(void*)";
 type CppType = String;
 
 #[derive(Clone, Copy, Debug)]
-enum SubFlavor {
-    Owned,
-    Borrowed,
-}
-
-#[derive(Clone, Copy, Debug)]
 enum Flavor {
     Argument(AbiVariant),
     Result(AbiVariant),
     InStruct,
     BorrowedArgument,
-    CanonicalAbi(SubFlavor),
 }
 
 #[derive(Default)]
@@ -1318,18 +1311,15 @@ impl CppInterfaceGenerator<'_> {
         let special = is_special_method(func);
         if !matches!(special, SpecialMethod::Allocate) {
             self.r#gen.c_src.src.push_str("{\n");
-            let needs_dealloc = if self.r#gen.opts.api_style == APIStyle::Symmetric
-                && matches!(variant, AbiVariant::GuestExport)
-            {
-                self.r#gen
-                    .c_src
-                    .src
-                    .push_str("std::vector<void*> _deallocate;\n");
-                self.r#gen.dependencies.needs_vector = true;
-                true
-            } else {
-                false
-            };
+            // Whether this function needs the `_deallocate` scratch vector.
+            // Symmetric exports always do (lifted arguments are pushed onto it).
+            // Any function that lowers a non-canonical list into a temporary
+            // canonical buffer also does (see `ListLower`), but that is only
+            // discovered during codegen and sets `f.needs_dealloc` then. The
+            // declaration is emitted lazily after codegen (below), so both
+            // paths are covered and no unused variable is produced.
+            let needs_dealloc = self.r#gen.opts.api_style == APIStyle::Symmetric
+                && matches!(variant, AbiVariant::GuestExport);
             let lift_lower = if export {
                 LiftLower::LiftArgsLowerResults
             } else {
@@ -1436,8 +1426,20 @@ impl CppInterfaceGenerator<'_> {
                     f.needs_dealloc = needs_dealloc;
                     f.cabi_post = None;
                     abi::call(f.r#gen.resolve, variant, lift_lower, func, &mut f, false);
+                    // `needs_dealloc` may have been turned on during codegen by
+                    // a non-canonical list lowering (see `ListLower`), so read
+                    // it back from `f` and emit the `_deallocate` declaration
+                    // lazily here rather than up front.
+                    let needs_dealloc = f.needs_dealloc;
                     let ret_area_decl = f.emit_ret_area_if_needed();
-                    let code = format!("{}{}", ret_area_decl, String::from(f.src));
+                    let body = String::from(f.src);
+                    let dealloc_decl = if needs_dealloc {
+                        self.r#gen.dependencies.needs_vector = true;
+                        "std::vector<void*> _deallocate;\n"
+                    } else {
+                        ""
+                    };
+                    let code = format!("{dealloc_decl}{ret_area_decl}{body}");
                     self.r#gen.c_src.src.push_str(&code);
                 }
             }
@@ -2597,51 +2599,72 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                 results.push(len);
             }
             abi::Instruction::ListLower { element, realloc } => {
+                // Lower a list whose element layout in C++ does *not* match the
+                // Canonical ABI (e.g. it contains a variant, a string, or a
+                // nested list). The element bytes must be written in the
+                // Canonical ABI layout, so we cannot lower "in place" by reusing
+                // the C++ `wit::vector`/`std::span` storage: its element layout
+                // differs and the in-place writes would clobber the source
+                // before it is read (see bytecodealliance/wit-bindgen#1592).
+                // Instead allocate a *fresh* canonical buffer and write into it.
+                //
+                // The buffer is a raw byte allocation, never a typed C++
+                // `wit::vector<T>`: it holds Canonical ABI bytes, so running a
+                // C++ element destructor over it would misinterpret the layout
+                // and, for borrowed elements, free memory the guest does not
+                // own. Ownership of the buffer is handled explicitly below.
                 let tmp = self.tmp();
                 let body = self.blocks.pop().unwrap();
                 let val = format!("_vec{tmp}");
-                let vres = format!("_res{tmp}");
-                let vptr = format!("_vptr{tmp}");
+                let ptr = format!("_ptr{tmp}");
                 let len = format!("_len{tmp}");
                 let size = self.r#gen.sizes.size(element);
+                let align = self.r#gen.sizes.align(element);
+                let ptr_type = self.r#gen.r#gen.opts.ptr_type();
+                // `realloc` names the canonical allocator when the receiver
+                // takes ownership of the lowered list. For a borrowed import
+                // argument it is `None`; we still allocate the temporary with
+                // `cabi_realloc` (always emitted) and free it after the call.
+                let alloc = realloc.unwrap_or("cabi_realloc");
                 self.push_str(&format!("auto&& {val} = {};\n", operands[0]));
                 self.push_str(&format!("auto {len} = (size_t)({val}.size());\n"));
-                let subvar = match self.variant {
-                    AbiVariant::GuestImport => SubFlavor::Borrowed,
-                    AbiVariant::GuestExport => todo!(),
-                    AbiVariant::GuestImportAsync => todo!(),
-                    AbiVariant::GuestExportAsync => todo!(),
-                    AbiVariant::GuestExportAsyncStackful => todo!(),
-                };
-                let tpe =
-                    self.r#gen
-                        .type_name(element, &self.namespace, Flavor::CanonicalAbi(subvar));
                 self.push_str(&format!(
-                    "auto {vres} = wit::vector<{tpe}>::allocate({len});\n"
-                ));
-                self.push_str(&format!(
-                    "auto {vptr} = ({})({vres}.data());\n",
-                    self.r#gen.r#gen.opts.ptr_type()
+                    "auto {ptr} = ({ptr_type}){alloc}(nullptr, 0, {align}, {len} * {size});\n",
+                    align = align.format(POINTER_SIZE_EXPRESSION),
+                    size = size.format(POINTER_SIZE_EXPRESSION),
                 ));
                 self.push_str(&format!("for (size_t i = 0; i < {len}; ++i) {{\n"));
                 self.push_str(&format!(
-                    "auto _base = {vptr} + i * {size};\n",
+                    "auto _base = {ptr} + i * {size};\n",
                     size = size.format(POINTER_SIZE_EXPRESSION)
                 ));
                 self.push_str(&format!("auto&& _iter_elem = {val}[i];\n"));
                 self.push_str(&format!("{}\n", body.0));
                 self.push_str("}\n");
                 if realloc.is_none() {
-                    results.push(vptr);
-                } else {
-                    // free the vector storage, but don't destroy elements
+                    // Guest calling an import: the lowered list is a temporary
+                    // the callee borrows only for the duration of the call. The
+                    // adapter owns it and must free it afterwards; the element
+                    // *contents* are borrowed from the caller and must not be
+                    // freed. Register the spine on `_deallocate` so the post-call
+                    // cleanup frees it (this also handles nested lists, whose
+                    // inner buffers are each pushed here as they are created).
+                    self.needs_dealloc = true;
+                    self.r#gen.r#gen.dependencies.needs_vector = true;
                     uwriteln!(
                         self.src,
-                        "wit::vector<{tpe}>::drop_raw({}.leak());\n",
-                        operands[0]
+                        "if ({len}>0) _deallocate.push_back((void*){ptr});"
                     );
-                    uwriteln!(self.src, "{vres}.leak();\n");
-                    results.push(vptr);
+                    results.push(ptr);
+                } else {
+                    // The receiver (the host, which frees via `cabi_post`, or an
+                    // import's caller) takes ownership of the fresh buffer. The
+                    // element contents were transferred into it by `body` (owned
+                    // members were leaked), so the source C++ vector's elements
+                    // own nothing: letting the source destruct frees only its
+                    // spine — no double free and no leak — so we deliberately do
+                    // not leak it here.
+                    results.push(ptr);
                 }
                 results.push(len);
             }
@@ -3385,6 +3408,18 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                         .join(", "),
                 );
                 self.src.push_str(");\n");
+                // Free any temporary canonical buffers allocated to lower
+                // non-canonical list arguments to this import (see `ListLower`).
+                // The callee borrowed them only for the duration of the call,
+                // which has now returned; their element contents were borrowed
+                // from the caller and are left untouched.
+                if self.needs_dealloc {
+                    uwriteln!(
+                        self.src,
+                        "for (auto i: _deallocate) {{ free(i); }}\n\
+                         _deallocate.clear();"
+                    );
+                }
             }
             abi::Instruction::CallInterface { func, .. } => {
                 // dbg!(func);
