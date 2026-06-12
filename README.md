@@ -17,7 +17,7 @@
   </p>
 </div>
 
-## About
+## About!
 
 [zulip]: https://bytecodealliance.zulipchat.com/#narrow/stream/327223-wit-bindgen
 
